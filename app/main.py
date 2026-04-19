@@ -14,8 +14,6 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 
-from alembic import command
-from alembic.config import Config
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -28,23 +26,9 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
 
 
-def run_migrations():
-    import subprocess
-    result = subprocess.run(
-        ["alembic", "upgrade", "head"],
-        cwd="/app",
-        capture_output=True,
-        text=True,
-    )
-    if result.stdout:
-        log.info("Migrations: %s", result.stdout)
-    if result.returncode != 0:
-        raise RuntimeError(f"Migrations failed: {result.stderr}")
-
-
 async def ensure_database_exists():
-    from sqlalchemy.ext.asyncio import create_async_engine
     from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
 
     default_url = settings.DATABASE_URL.rsplit("/", 1)[0] + "/postgres"
     engine = create_async_engine(default_url, isolation_level="AUTOCOMMIT")
@@ -89,7 +73,6 @@ async def lifespan(app: FastAPI):
     log.info("Starting up %s …", settings.PROJECT_NAME)
     _setup_cloudwatch_logging()
     await ensure_database_exists()
-    run_migrations()
     async with AsyncSessionLocal() as db:
         await init_db(db)
     yield

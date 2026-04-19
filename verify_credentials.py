@@ -1,6 +1,8 @@
 """Run this directly on the host (not inside Docker) to verify credentials."""
 import os
+
 from dotenv import load_dotenv
+
 load_dotenv()
 
 key_id = os.getenv("AWS_ACCESS_KEY_ID", "")
@@ -32,12 +34,13 @@ url = client.generate_presigned_url(
     Params={"Bucket": bucket, "Key": "attachments/verify.txt"},
     ExpiresIn=60,
 )
-print(f"Presigned URL generated OK")
+print("Presigned URL generated OK")
 print(f"URL: {url[:80]}...")
 print()
 
 # Test 2: upload using urllib — sends URL as-is without re-encoding query params
 import urllib.request
+
 req = urllib.request.Request(url, data=b"hello", method="PUT")
 with urllib.request.urlopen(req) as resp:
     print(f"S3 PUT status: {resp.status}")

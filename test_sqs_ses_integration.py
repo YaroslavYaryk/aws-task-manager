@@ -172,7 +172,7 @@ def poll_sqs_for_message(queue_url: str, task_id: str, timeout: int = 30) -> dic
 
 def verify_message_contents(msg: dict, task_title: str) -> None:
     body = json.loads(msg["Body"])
-    print(f"  Message contents:")
+    print("  Message contents:")
     for k, v in body.items():
         print(f"    {k}: {v}")
 
@@ -181,7 +181,7 @@ def verify_message_contents(msg: dict, task_title: str) -> None:
     assert body["assignee_email"] == ASSIGNEE_EMAIL, "Wrong assignee email"
     assert "assigner_name" in body, "Missing assigner_name"
     assert "project_name" in body, "Missing project_name"
-    print(f"  All message fields verified")
+    print("  All message fields verified")
 
 
 def send_email_via_ses(body: dict) -> str:
@@ -214,7 +214,7 @@ def send_email_via_ses(body: dict) -> str:
 
 def delete_sqs_message(queue_url: str, receipt_handle: str) -> None:
     sqs_client().delete_message(QueueUrl=queue_url, ReceiptHandle=receipt_handle)
-    print(f"  Message deleted from SQS")
+    print("  Message deleted from SQS")
 
 
 def verify_env() -> str:
@@ -264,7 +264,7 @@ def main():
 
     step(5, "Assign task → triggers SQS publish")
     assign_task(task_id, assignee_id, assigner_headers)
-    print(f"  API returned 200 — message should be in SQS now")
+    print("  API returned 200 — message should be in SQS now")
 
     step(6, "Verify message arrived in SQS")
     msg = poll_sqs_for_message(queue_url, task_id)
