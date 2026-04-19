@@ -9,12 +9,12 @@ run_sync(do_run_migrations) inside an async connection.
 import asyncio
 from logging.config import fileConfig
 
-from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import create_async_engine
 
 # Make sure all models are imported so Alembic sees them in metadata
 import app.models  # noqa: F401
+from alembic import context
 from app.core.config import settings
 from app.db.base import Base
 

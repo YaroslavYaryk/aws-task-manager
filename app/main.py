@@ -27,8 +27,8 @@ log = logging.getLogger(__name__)
 
 
 async def ensure_database_exists():
-    from sqlalchemy.ext.asyncio import create_async_engine
     from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
 
     default_url = settings.DATABASE_URL.rsplit("/", 1)[0] + "/postgres"
     engine = create_async_engine(default_url, isolation_level="AUTOCOMMIT")
