@@ -1,4 +1,3 @@
-import pytest
 
 USER = {
     "email": "auth@example.com",

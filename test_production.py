@@ -22,7 +22,6 @@ Notes:
 """
 
 import sys
-import time
 import urllib.request
 import uuid
 
@@ -218,7 +217,7 @@ def test_projects(token1: str, token2: str) -> tuple[str, str]:
 
     # Get single
     r = requests.get(f"{BASE_URL}/projects/{project_id}", headers=headers(token1))
-    ok(f"GET /projects/{{id}}", r)
+    ok("GET /projects/{id}", r)
 
     # Update
     r = requests.patch(f"{BASE_URL}/projects/{project_id}",
@@ -396,7 +395,7 @@ def test_attachments(task_id: str, token1: str) -> None:
             content = resp.read()
             assert content == TEST_FILE_CONTENT
             passed += 1
-            print(f"  OK   [200] GET download_url (content verified)")
+            print("  OK   [200] GET download_url (content verified)")
     except Exception as e:
         failed += 1
         print(f"  FAIL download verify: {e}")

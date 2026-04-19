@@ -8,8 +8,8 @@ Project CRUD — shows more complex queries:
 import uuid
 
 from sqlalchemy import or_, select
-from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.crud.base import CRUDBase
 from app.models.project import Project, ProjectMember, ProjectRole

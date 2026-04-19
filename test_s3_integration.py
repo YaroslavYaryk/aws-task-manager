@@ -18,7 +18,6 @@ Run from the project root while `make up` is running:
 
 import os
 import sys
-
 import urllib.request
 
 import requests
@@ -180,7 +179,7 @@ def list_and_verify(task_id: str, attachment_id: str, headers: dict) -> None:
     if r2.content != TEST_FILE_CONTENT:
         print(f"  FAIL content mismatch: got {r2.content!r}")
         sys.exit(1)
-    print(f"  Downloaded and verified file content matches original")
+    print("  Downloaded and verified file content matches original")
 
 
 def delete_attachment(attachment_id: str, headers: dict) -> None:
@@ -189,7 +188,7 @@ def delete_attachment(attachment_id: str, headers: dict) -> None:
     if r.status_code != 204:
         print(f"  FAIL delete: {r.status_code} — {r.text}")
         sys.exit(1)
-    print(f"  OK   attachment deleted from S3 and database")
+    print("  OK   attachment deleted from S3 and database")
 
 
 def verify_aws_env() -> None:

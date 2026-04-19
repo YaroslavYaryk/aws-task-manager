@@ -1,4 +1,3 @@
-import pytest
 
 PROJECT = {"name": "My Project", "description": "A description"}
 

@@ -11,3 +11,7 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]
 ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"app/models/*.py" = ["F821"]   # SQLAlchemy string forward references resolved at runtime
+"verify_credentials.py" = ["E402"]  # intentional late imports after env-var prints
