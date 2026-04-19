@@ -125,4 +125,4 @@ async def cloudwatch_metrics_middleware(request: Request, call_next):
 # Keep it fast — no DB call needed; if the app is up, this returns 200.
 @app.get("/health", tags=["ops"])
 async def health_check():
-    return {"status": "ok"}
+    return {"status": "ok", 'success': True, 'message': 'All good!'}
