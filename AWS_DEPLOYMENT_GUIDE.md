@@ -22,9 +22,10 @@ A complete reference for deploying a containerized FastAPI application on AWS. E
 14. [SES — Simple Email Service](#ses)
 15. [ElastiCache — Redis](#elasticache)
 16. [CloudWatch — Monitoring and Logging](#cloudwatch)
-17. [How Everything Connects](#how-everything-connects)
-18. [Deployment Checklist](#deployment-checklist)
-19. [Common Problems and Solutions](#common-problems-and-solutions)
+17. [CI/CD — GitHub Actions](#cicd)
+18. [How Everything Connects](#how-everything-connects)
+19. [Deployment Checklist](#deployment-checklist)
+20. [Common Problems and Solutions](#common-problems-and-solutions)
 
 ---
 
@@ -3621,6 +3622,304 @@ redis.exceptions.ResponseError: CROSSSLOT Keys in request don't hash to the same
 1. Temporarily enable public access on RDS + whitelist your IP in RDS security group
 2. Use SSM Session Manager port forwarding through an EC2 instance
 3. Use a Bastion Host
+
+---
+
+## CI/CD — GitHub Actions {#cicd}
+
+This project uses GitHub Actions for continuous integration and continuous deployment. Two workflows are defined in `.github/workflows/`:
+
+- **`ci.yml`** — runs on every pull request to `main`: lints the code with ruff and runs the full test suite against a real PostgreSQL database
+- **`cd.yml`** — runs on every push to `main` (i.e. when a PR is merged): builds a new Docker image, pushes it to ECR, runs database migrations as a one-off ECS task, then deploys both ECS services
+
+### Why separate CI and CD
+
+CI runs on pull requests. Its job is to catch bugs before they reach `main`. CD runs after merge, when the code is already known to be clean. This means:
+
+- Failed tests block the merge — they never reach production
+- The deployment pipeline only fires on code that passed CI
+- You get a clear audit trail: each GitHub Actions run shows exactly which commit triggered a deploy and what image was built
+
+The two workflows trigger independently. CI triggers on `pull_request`, CD triggers on `push` to `main`. A merge to `main` produces a push event, which fires CD.
+
+---
+
+### OIDC Authentication — No Long-Lived Keys
+
+The most important security decision in this pipeline is that **no AWS access keys are stored anywhere in GitHub**. Instead, the CD workflow uses OpenID Connect (OIDC) to authenticate with AWS.
+
+#### How it works
+
+```
+GitHub Actions job starts
+        │
+        ▼
+GitHub generates a short-lived JWT (JSON Web Token)
+The token contains: repo name, branch, workflow name, commit SHA
+        │
+        ▼
+Workflow calls AWS STS: AssumeRoleWithWebIdentity
+Passes the JWT as proof of identity
+        │
+        ▼
+AWS checks two things:
+  1. Do I trust GitHub's OIDC provider?  → yes (you added it to IAM)
+  2. Does the token match the trust condition?  → repo + branch match
+        │
+        ▼
+AWS issues temporary credentials
+(access key + secret + session token, valid ~1 hour)
+        │
+        ▼
+Remaining workflow steps use these credentials automatically
+Credentials expire when the job ends
+```
+
+No human ever sees these credentials. They are generated per-job and expire automatically. If someone steals a log file or environment dump from the runner, the credentials are already dead.
+
+#### Setting up OIDC (one-time)
+
+**Step 1 — Add GitHub as an OIDC identity provider in IAM:**
+
+IAM Console → Identity providers → Add provider
+- Provider type: OpenID Connect
+- Provider URL: `https://token.actions.githubusercontent.com`
+- Audience: `sts.amazonaws.com`
+
+This tells AWS: "I trust identity tokens issued by GitHub Actions."
+
+**Step 2 — Create an IAM role with a trust policy:**
+
+IAM → Roles → Create role → Web identity
+
+Trust policy (what GitHub Actions is allowed to assume this role):
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::YOUR_ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+        },
+        "StringLike": {
+          "token.actions.githubusercontent.com:sub": "repo:YOUR_GITHUB_USERNAME/YOUR_REPO:ref:refs/heads/main"
+        }
+      }
+    }
+  ]
+}
+```
+
+The `sub` condition is critical. It restricts which GitHub repository and branch can assume this role. Even if another repository on GitHub tried to assume it, AWS would reject it because the `sub` claim would not match.
+
+**Step 3 — Attach permissions to the role:**
+
+The deployment role needs exactly two AWS managed policies:
+
+| Policy | Why it is needed |
+|---|---|
+| `AmazonEC2ContainerRegistryPowerUser` | Push Docker images to ECR |
+| `AmazonECS_FullAccess` | Describe/register task definitions, run migration tasks, update services |
+
+`AmazonECS_FullAccess` also includes `iam:PassRole` scoped to ECS, which is required when calling `run-task` — ECS needs permission to pass the task execution role and task role to the container.
+
+**Step 4 — Add the role ARN to GitHub:**
+
+GitHub repo → Settings → Variables → Actions → New repository variable:
+
+| Variable | Value |
+|---|---|
+| `AWS_DEPLOY_ROLE_ARN` | `arn:aws:iam::123456789012:role/github-deploy` |
+
+This is stored as a variable (not a secret) because it contains no credentials — it is just an identifier.
+
+---
+
+### CI Workflow — `ci.yml`
+
+```
+Trigger: pull_request to main
+         push to main
+```
+
+**Lint job:**
+1. Check out code
+2. Install ruff
+3. Run `ruff check .` — fails immediately if any linting errors exist
+
+**Test job:**
+1. Spin up a PostgreSQL 16 service container (health-checked before tests run)
+2. Check out code
+3. Install all dependencies from `requirements-dev.txt`
+4. Run `pytest -v --tb=short`
+
+The test job sets these environment variables:
+
+```yaml
+DATABASE_URL: postgresql+asyncpg://postgres:postgres@localhost:5432/taskmanager_test
+SECRET_KEY: ci-test-secret-key-not-used-in-production
+CLOUDWATCH_ENABLED: "false"
+REDIS_URL: redis://localhost:6379/0  # not used — fakeredis replaces it
+```
+
+`CLOUDWATCH_ENABLED: "false"` prevents the app from trying to connect to real CloudWatch during tests. Redis is replaced entirely by `fakeredis` in the test fixtures — no real Redis service is needed.
+
+#### Test infrastructure
+
+Tests use a separate PostgreSQL database (`taskmanager_test`) that is created fresh for each CI run by the service container. The test fixtures:
+
+- Create all tables once at session start (`setup_database`)
+- Provide a real async database session per test (`db`)
+- Clear all rows after each test (table truncation, not drop/recreate — faster)
+- Replace `get_db` dependency with the test session via FastAPI `dependency_overrides`
+- Replace Redis with `fakeredis.aioredis.FakeRedis` via `unittest.mock.patch`
+
+All tests are async, using `pytest-asyncio` with `asyncio_mode = "auto"` and `asyncio_default_test_loop_scope = "session"` so all fixtures and tests share the same event loop — required to avoid cross-loop conflicts with asyncpg connections.
+
+---
+
+### CD Workflow — `cd.yml`
+
+```
+Trigger: push to main
+```
+
+The full deployment pipeline runs in a single job with these stages:
+
+#### Stage 1 — AWS authentication
+
+```yaml
+- uses: aws-actions/configure-aws-credentials@v4
+  with:
+    role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+    aws-region: eu-west-1
+```
+
+This performs the OIDC exchange described above. All subsequent steps in the job automatically use the temporary credentials returned by AWS STS.
+
+#### Stage 2 — Build and push Docker image
+
+```yaml
+IMAGE=$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+docker build -t $IMAGE .
+docker push $IMAGE
+docker tag $IMAGE $REGISTRY/$ECR_REPOSITORY:latest
+docker push $REGISTRY/$ECR_REPOSITORY:latest
+```
+
+The image is tagged with the full git commit SHA (`github.sha`). This makes every image uniquely traceable to the exact commit that produced it. The `latest` tag is also pushed for convenience but is never used in task definitions — always reference the SHA tag in production to ensure you know exactly what is running.
+
+#### Stage 3 — Update task definition
+
+```yaml
+aws ecs describe-task-definition --task-definition taskmanager \
+  --query taskDefinition > task-definition.json
+```
+
+This fetches the current live task definition. The `amazon-ecs-render-task-definition` action then swaps only the image URI inside it, leaving all other settings (CPU, memory, environment variables, roles, log configuration) unchanged.
+
+Read-only fields that ECS rejects on re-registration are stripped with `jq`:
+```bash
+jq 'del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+        .compatibilities, .registeredAt, .registeredBy)'
+```
+
+The cleaned definition is registered as a new revision. ECS task definitions are immutable and versioned — each deployment produces a new revision number (e.g. `taskmanager:42`).
+
+#### Stage 4 — Run database migrations
+
+This is the most important architectural decision in the pipeline. Migrations run **before** the new application code is deployed to the running services.
+
+```bash
+aws ecs run-task \
+  --cluster taskmanager \
+  --task-definition taskmanager:42 \
+  --launch-type FARGATE \
+  --network-configuration "awsvpcConfiguration={...}" \
+  --overrides '{
+    "containerOverrides": [{
+      "name": "api",
+      "command": ["alembic", "upgrade", "head"]
+    }]
+  }'
+```
+
+This starts a **one-off ECS task** using the new image revision but overrides the command to `alembic upgrade head` instead of the normal application startup command. The task:
+
+1. Pulls the new image from ECR
+2. Connects to the production RDS database
+3. Runs all pending migrations
+4. Exits with code 0 on success, non-zero on failure
+
+The workflow waits for the task to stop (`aws ecs wait tasks-stopped`) then reads the container exit code. If it is non-zero, the pipeline fails here and the running services are **never touched** — users continue on the old version with no disruption.
+
+**Why run migrations as a separate ECS task and not inside the app startup:**
+
+Running `alembic upgrade head` inside the application's lifespan function is an anti-pattern for several reasons:
+
+- If you have 3 running tasks and they all restart simultaneously, all 3 try to run migrations at the same time — migrations are not safe to run concurrently
+- If a migration fails, the app crashes on startup and ECS marks the deployment as failed, but by then some tasks may have partially applied migrations
+- There is no way to abort the deployment before touching production if migrations fail — the new code is already being deployed
+
+The one-off task pattern solves all of this: migrations run exactly once, in a controlled environment, before any traffic-serving container is changed.
+
+#### Stage 5 — Deploy services
+
+```yaml
+- uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+  with:
+    task-definition: task-definition.json
+    service: taskmanager-api
+    cluster: taskmanager
+    wait-for-service-stability: true
+```
+
+This registers the updated task definition and triggers a rolling deployment on the ECS service. ECS replaces old tasks with new ones according to the deployment configuration (minimum healthy percent, maximum percent).
+
+`wait-for-service-stability: true` makes the workflow block until ECS confirms the service is stable — all new tasks are running and healthy. If tasks crash on startup (e.g. app bug, missing environment variable), this step times out and the workflow fails, making the problem visible immediately in the GitHub Actions UI.
+
+The worker service is deployed after the API service. This ensures the API is serving the new version before the worker switches over.
+
+---
+
+### Deployment configuration — zero downtime with one task
+
+By default, with a desired count of 1, ECS will stop the old task before starting the new one, creating a brief gap where no task is running. To avoid this:
+
+ECS Console → your service → Update service → Deployment configuration:
+- **Minimum healthy percent**: `100` — ECS must keep 100% of desired tasks running at all times
+- **Maximum percent**: `200` — ECS is allowed to run up to 200% (i.e. 2 tasks) during deployment
+
+With these settings, ECS starts the new task first, waits for it to pass health checks, then stops the old task. On Fargate this costs nothing extra — you only pay for the ~60 seconds both tasks overlap.
+
+---
+
+### GitHub repository variables vs secrets
+
+Two types of stored values are used in this pipeline:
+
+**Variables** (`vars.NAME`) — for non-sensitive identifiers that are useful to see in logs:
+- `AWS_DEPLOY_ROLE_ARN` — the IAM role ARN (contains no credentials)
+- `ECS_SUBNET_ID` — subnet identifier
+- `ECS_SECURITY_GROUP_ID` — security group identifier
+
+**Secrets** (`secrets.NAME`) — for sensitive values that should never appear in logs. This project does not store any AWS credentials in GitHub secrets because OIDC eliminates the need. Application secrets (database passwords, JWT keys, etc.) are stored in AWS Secrets Manager and injected into ECS tasks at runtime — they never pass through GitHub at all.
+
+---
+
+### What to check after a deployment
+
+1. **GitHub Actions tab** — both CI and CD jobs green
+2. **ECR** — new image tag (commit SHA) visible with a recent push timestamp
+3. **ECS → cluster → Tasks → Stopped** — find the migration task, confirm exit code `0`
+4. **ECS → service → Events** — "service has reached a steady state" with a recent timestamp
+5. **Application** — hit the `/docs` or `/api/v1/health` endpoint and confirm a response
 
 ---
 
