@@ -1,0 +1,156 @@
+name: CD
+
+on:
+  push:
+    branches: [main]
+
+# Required for OIDC — allows GitHub to request a JWT token from AWS
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: eu-west-1
+  ECR_REPOSITORY: taskmanager/api
+  ECS_CLUSTER: taskmanager2
+  ECS_SERVICE_API: taskmanager-api
+  ECS_SERVICE_WORKER: taskmanager-worker
+  # Task definition family name (without revision number)
+  ECS_TASK_DEFINITION: taskmanager
+  # Container name inside the task definition
+  CONTAINER_NAME: api
+
+jobs:
+  deploy:
+    name: Build → Migrate → Deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # ── AWS auth via OIDC ────────────────────────────────────────────────────
+      # No long-lived keys stored in GitHub.
+      # The role ARN is stored as a GitHub Actions variable (not a secret —
+      # it contains no credentials, just an ARN).
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ── Build and push Docker image ──────────────────────────────────────────
+      - name: Login to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        id: build
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          IMAGE=$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker build -t $IMAGE .
+          docker push $IMAGE
+          # Also tag as latest for convenience (do not rely on latest in task defs)
+          docker tag $IMAGE $REGISTRY/$ECR_REPOSITORY:latest
+          docker push $REGISTRY/$ECR_REPOSITORY:latest
+          echo "image=$IMAGE" >> $GITHUB_OUTPUT
+
+      # ── Update task definition with new image ────────────────────────────────
+      # Fetch the current task definition, swap in the new image URI,
+      # and register a new revision. All subsequent steps use this revision.
+      - name: Fetch current task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition $ECS_TASK_DEFINITION \
+            --query taskDefinition \
+            > task-definition.json
+
+      - name: Update image in task definition
+        id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ steps.build.outputs.image }}
+
+      - name: Register new task definition revision
+        id: register
+        run: |
+          # Strip read-only fields that ECS rejects on re-registration
+          TASK_DEF=$(cat ${{ steps.task-def.outputs.task-definition }} | \
+            jq 'del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                    .compatibilities, .registeredAt, .registeredBy)')
+          REVISION=$(aws ecs register-task-definition \
+            --cli-input-json "$TASK_DEF" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)
+          echo "arn=$REVISION" >> $GITHUB_OUTPUT
+
+      # ── Run database migrations ──────────────────────────────────────────────
+      # Uses the NEW image (just built) so schema always matches the code
+      # being deployed. If migrations fail the pipeline stops here — the
+      # running ECS services are untouched and continue serving the old version.
+      - name: Run migrations
+        run: |
+          TASK_ARN=$(aws ecs run-task \
+            --cluster $ECS_CLUSTER \
+            --task-definition ${{ steps.register.outputs.arn }} \
+            --launch-type FARGATE \
+            --network-configuration "awsvpcConfiguration={
+              subnets=[${{ vars.ECS_SUBNET_ID }}],
+              securityGroups=[${{ vars.ECS_SECURITY_GROUP_ID }}],
+              assignPublicIp=ENABLED
+            }" \
+            --overrides '{
+              "containerOverrides": [{
+                "name": "${{ env.CONTAINER_NAME }}",
+                "command": ["alembic", "upgrade", "head"]
+              }]
+            }' \
+            --query 'tasks[0].taskArn' \
+            --output text)
+
+          echo "Migration task ARN: $TASK_ARN"
+
+          # Wait until the task finishes (success or failure)
+          aws ecs wait tasks-stopped \
+            --cluster $ECS_CLUSTER \
+            --tasks $TASK_ARN
+
+          # Read the container exit code — non-zero means migration failed
+          EXIT_CODE=$(aws ecs describe-tasks \
+            --cluster $ECS_CLUSTER \
+            --tasks $TASK_ARN \
+            --query 'tasks[0].containers[0].exitCode' \
+            --output text)
+
+          echo "Migration exit code: $EXIT_CODE"
+
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "❌ Migration failed — aborting deployment"
+            exit 1
+          fi
+
+          echo "✅ Migrations applied successfully"
+
+      # ── Deploy services ──────────────────────────────────────────────────────
+      # Both services use the same task definition (same image, different command).
+      # The worker service is updated after the API so traffic is served
+      # by the new API version before the worker switches over.
+      - name: Deploy API service
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE_API }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+      - name: Deploy worker service
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE_WORKER }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
