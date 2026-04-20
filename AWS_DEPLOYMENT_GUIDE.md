@@ -26,6 +26,7 @@ A complete reference for deploying a containerized FastAPI application on AWS. E
 18. [How Everything Connects](#how-everything-connects)
 19. [Deployment Checklist](#deployment-checklist)
 20. [Common Problems and Solutions](#common-problems-and-solutions)
+21. [Lambda — Serverless Worker](#lambda)
 
 ---
 
@@ -3924,3 +3925,210 @@ Two types of stored values are used in this pipeline:
 ---
 
 *This guide documents the deployment of the TaskManager FastAPI application to AWS ECS Fargate with RDS PostgreSQL and S3 file attachments. Last updated 2026-04-18.*
+---
+
+## Lambda — Serverless Worker <a name="lambda"></a>
+
+### What is Lambda
+
+AWS Lambda is a **serverless compute service** — you upload code (or a Docker image), define what triggers it, and AWS runs it without you managing any servers, OS, or runtime environment.
+
+Key characteristics:
+
+- **Event-driven** — Lambda does not run continuously. It executes in response to a trigger (SQS message, HTTP request via API Gateway, S3 upload, scheduled cron, etc.) and stops when the handler returns.
+- **Stateless** — each invocation is independent. No data persists in memory between invocations. Persistent state must live in external services (S3, RDS, DynamoDB, etc.).
+- **Pay per use** — you are billed only for the milliseconds your code actually runs, not for idle time. The free tier covers 1 million invocations and 400,000 GB-seconds of compute per month.
+- **Auto-scaling** — Lambda scales horizontally by default. If 100 messages arrive simultaneously, AWS runs 100 concurrent Lambda instances. No configuration needed.
+
+#### Execution model
+
+When a trigger fires:
+1. AWS finds (or starts) a container running your function
+2. Your `handler()` function is called with the event payload
+3. Your code runs, returns a response, and the container is either reused for the next invocation or discarded
+
+#### Cold starts
+
+If no container is available when an invocation arrives, AWS must start a new one. This is called a **cold start** and adds latency (~200ms–2s depending on runtime and image size). Subsequent invocations reuse the warm container and start in milliseconds.
+
+Cold starts happen when:
+- The function has not been invoked recently (~15 min idle)
+- Concurrent invocations exceed the number of warm containers
+
+For a background worker processing emails, cold start latency is irrelevant — a few hundred milliseconds added to email delivery does not matter.
+
+#### Constraints
+
+| Limit | Value |
+|---|---|
+| Max execution time | 15 minutes per invocation |
+| Memory | 128 MB – 10 GB |
+| Deployment package (zip) | 250 MB unzipped |
+| Deployment package (container image) | 10 GB |
+| Concurrent executions (default) | 1,000 per region (can be increased) |
+
+#### Deployment options
+
+Lambda functions can be deployed as:
+- **Zip package** — upload a `.zip` of your code and dependencies directly
+- **Container image** — build a Docker image using AWS's Lambda base image, push to ECR, point Lambda at it. This is what this project uses — it reuses the existing Docker workflow and has a 10 GB size limit vs 250 MB for zips.
+
+---
+
+### Why Lambda for the worker
+
+The original architecture ran a separate ECS Fargate container that polled SQS in a `while True` loop 24/7. This worked but was wasteful — the container spent most of its time idle, waiting for messages that arrive infrequently.
+
+Lambda replaces it with an event-driven model:
+- SQS triggers Lambda automatically when messages arrive — no polling loop needed
+- Lambda runs only when there is work to do — idle time costs nothing
+- AWS free tier covers 1 million Lambda invocations per month
+- Scales automatically — if 50 messages arrive simultaneously, AWS runs 50 Lambda instances in parallel
+
+### Architecture
+
+```
+FastAPI API (ECS)
+      │
+      │  publish_task_assigned() → ~5ms, non-blocking
+      ▼
+SQS FIFO Queue (taskmanager-notifications.fifo)
+      │
+      │  AWS triggers Lambda automatically
+      ▼
+Lambda (taskmanager-sqs-worker)
+      │
+      │  send_task_assigned_email()
+      ▼
+SES → recipient inbox
+```
+
+### Project structure
+
+```
+docker_aws/
+└── lambda/
+    ├── handler.py        ← Lambda entrypoint (replaces worker/main.py)
+    ├── Dockerfile        ← Lambda-compatible image
+    └── requirements.txt  ← minimal deps: boto3, pydantic-settings only
+```
+
+### How the handler works
+
+```python
+def handler(event: dict, context) -> dict:
+    failed = []
+    for record in event.get("Records", []):
+        message_id = record["messageId"]
+        try:
+            body = json.loads(record["body"])
+            _handle_message(body)
+        except Exception as exc:
+            failed.append({"itemIdentifier": message_id})
+    return {"batchItemFailures": failed}
+```
+
+- Lambda receives up to 10 SQS messages per invocation (configured on the trigger)
+- `batchItemFailures` — if one message fails, only that message is retried; successfully processed messages are not re-delivered. Without this, a single failure would retry the entire batch.
+- SQS automatically deletes messages that were not returned in `batchItemFailures`
+
+### IAM role
+
+The Lambda execution role (`taskmanager-lambda-worker-role`) has two policies:
+- `AWSLambdaSQSQueueExecutionRole` — allows Lambda to read from and delete messages in SQS, and write logs to CloudWatch
+- `AmazonSESFullAccess` — allows sending emails via SES
+
+**Important:** do not pass `aws_access_key_id` and `aws_secret_access_key` explicitly to boto3 clients used in Lambda. Lambda injects temporary credentials (access key + secret + **session token**) as environment variables. If you pass only the access key and secret explicitly, the session token is missing and all AWS API calls fail with `InvalidClientTokenId`. Let boto3 use its credential chain automatically — it handles the session token correctly.
+
+### Docker image
+
+Lambda requires a single-platform `linux/amd64` image. Building with the default Docker buildx creates a multi-platform manifest list that Lambda rejects with:
+
+```
+The image manifest, config or layer media type for the source image is not supported.
+```
+
+Always build with:
+```bash
+docker build --platform linux/amd64 --provenance=false -f lambda/Dockerfile -t <image> .
+```
+
+`--provenance=false` prevents Docker from adding an attestation manifest, which also causes the multi-manifest issue.
+
+The Dockerfile uses `public.ecr.aws/lambda/python:3.12` as the base image (AWS's official Lambda runtime) and only copies the modules the worker needs — `app/core/config.py` and `app/services/ses.py` — keeping the image small.
+
+The build context must be the project root (not the `lambda/` directory) because the Dockerfile copies files from `app/`:
+```bash
+# from docker_aws/ root:
+docker build -f lambda/Dockerfile .
+```
+
+### SQS trigger configuration
+
+| Setting | Value | Why |
+|---|---|---|
+| Batch size | 10 | Process up to 10 messages per invocation |
+| Report batch item failures | Enabled | Retry only failed messages, not the whole batch |
+| Queue | taskmanager-notifications.fifo | FIFO ensures ordered delivery per MessageGroupId |
+
+### Retry and DLQ behaviour
+
+SQS + Lambda retries follow the same pattern as the old worker:
+
+1. Lambda receives a message and starts processing
+2. If `_handle_message()` raises an exception, the message ID is returned in `batchItemFailures`
+3. SQS makes the message visible again after the visibility timeout (30s)
+4. SQS retries delivery up to `maxReceiveCount` times (configured on the queue)
+5. After `maxReceiveCount` failures, SQS moves the message to the DLQ (`taskmanager-notifications-dlq.fifo`) for manual inspection
+
+### ECR repository
+
+A separate ECR repository holds the worker image:
+- API: `325460142433.dkr.ecr.eu-west-1.amazonaws.com/taskmanager/api`
+- Worker: `325460142433.dkr.ecr.eu-west-1.amazonaws.com/taskmanager/worker`
+
+### Makefile targets
+
+```bash
+make lambda-build    # build the worker image (linux/amd64, no provenance)
+make lambda-push     # login to ECR and push
+make lambda-update   # update Lambda function code to latest image
+make lambda-setup    # full first-time setup: ECR repo + build + push + role + create + trigger
+```
+
+### CI/CD integration
+
+The CD pipeline (`cd.yml`) builds and deploys both the API and the Lambda worker on every push to `main`:
+
+1. Build API image → push to `taskmanager/api` → deploy to ECS
+2. Build worker image → push to `taskmanager/worker` → `aws lambda update-function-code` → wait for update
+
+The `github-deploy` IAM role has `AWSLambda_FullAccess` in addition to its existing ECR and ECS policies.
+
+### What to check after a deployment
+
+1. **GitHub Actions** — CD job green, both build steps and the Lambda deploy step succeeded
+2. **ECR** — new image tag (commit SHA) visible in `taskmanager/worker`
+3. **Lambda → Monitor → CloudWatch logs** — send a test SQS message and confirm `Email sent — SES message ID: ...` appears in the log stream
+4. **Inbox** — confirm the test email was received
+
+### Sending a test message manually
+
+```bash
+aws sqs send-message \
+  --queue-url "https://sqs.eu-west-1.amazonaws.com/325460142433/taskmanager-notifications.fifo" \
+  --message-body '{
+    "event": "task.assigned",
+    "task_id": "test-001",
+    "task_title": "Test",
+    "project_name": "TestProject",
+    "assignee_email": "you@example.com",
+    "assignee_name": "Your Name",
+    "assigner_name": "Admin"
+  }' \
+  --message-group-id "notifications" \
+  --message-deduplication-id "test-$(date +%s)" \
+  --region eu-west-1
+```
+
+---
