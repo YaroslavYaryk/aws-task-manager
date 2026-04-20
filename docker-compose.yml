@@ -54,19 +54,6 @@ services:
     volumes:
       - .:/app  # mount source for hot-reload in dev; remove in prod
 
-  worker:
-    build: .
-    restart: unless-stopped
-    env_file: .env
-    command: python -m worker.main
-    depends_on:
-      migrate:
-        condition: service_completed_successfully
-      redis:
-        condition: service_healthy
-    volumes:
-      - .:/app
-
   # PgAdmin — handy for inspecting the DB locally
   pgadmin:
     image: dpage/pgadmin4:latest

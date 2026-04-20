@@ -20,8 +20,6 @@ def _ses_client():
     return boto3.client(
         "ses",
         region_name=settings.SES_REGION,
-        aws_access_key_id=settings.AWS_ACCESS_KEY_ID or None,
-        aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY or None,
         config=Config(signature_version="s3v4"),
     )
 

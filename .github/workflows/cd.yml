@@ -12,13 +12,12 @@ permissions:
 env:
   AWS_REGION: eu-west-1
   ECR_REPOSITORY: taskmanager/api
+  ECR_WORKER_REPOSITORY: taskmanager/worker
   ECS_CLUSTER: taskmanager2
   ECS_SERVICE_API: taskmanager-api
-  ECS_SERVICE_WORKER: taskmanager-worker
-  # Task definition family name (without revision number)
   ECS_TASK_DEFINITION: taskmanager
-  # Container name inside the task definition
   CONTAINER_NAME: api
+  LAMBDA_FUNCTION: taskmanager-sqs-worker
 
 jobs:
   deploy:
@@ -43,7 +42,7 @@ jobs:
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build and push image
+      - name: Build and push API image
         id: build
         env:
           REGISTRY: ${{ steps.ecr-login.outputs.registry }}
@@ -52,10 +51,32 @@ jobs:
           IMAGE=$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
           docker build -t $IMAGE .
           docker push $IMAGE
-          # Also tag as latest for convenience (do not rely on latest in task defs)
           docker tag $IMAGE $REGISTRY/$ECR_REPOSITORY:latest
           docker push $REGISTRY/$ECR_REPOSITORY:latest
           echo "image=$IMAGE" >> $GITHUB_OUTPUT
+
+      - name: Build and push Lambda worker image
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          WORKER_IMAGE=$REGISTRY/$ECR_WORKER_REPOSITORY:${{ github.sha }}
+          docker build --platform linux/amd64 --provenance=false \
+            -f lambda/Dockerfile -t $WORKER_IMAGE .
+          docker push $WORKER_IMAGE
+          docker tag $WORKER_IMAGE $REGISTRY/$ECR_WORKER_REPOSITORY:latest
+          docker push $REGISTRY/$ECR_WORKER_REPOSITORY:latest
+
+      - name: Deploy Lambda worker
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          aws lambda update-function-code \
+            --function-name $LAMBDA_FUNCTION \
+            --image-uri $REGISTRY/$ECR_WORKER_REPOSITORY:${{ github.sha }} \
+            --region $AWS_REGION
+          aws lambda wait function-updated \
+            --function-name $LAMBDA_FUNCTION \
+            --region $AWS_REGION
 
       # ── Update task definition with new image ────────────────────────────────
       # Fetch the current task definition, swap in the new image URI,
@@ -144,13 +165,5 @@ jobs:
         with:
           task-definition: ${{ steps.task-def.outputs.task-definition }}
           service: ${{ env.ECS_SERVICE_API }}
-          cluster: ${{ env.ECS_CLUSTER }}
-          wait-for-service-stability: true
-
-      - name: Deploy worker service
-        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
-        with:
-          task-definition: ${{ steps.task-def.outputs.task-definition }}
-          service: ${{ env.ECS_SERVICE_WORKER }}
           cluster: ${{ env.ECS_CLUSTER }}
           wait-for-service-stability: true
